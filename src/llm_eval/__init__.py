@@ -1,6 +1,6 @@
 """llm-eval-ci — pytest for LLMs/agents in CI (stdlib-only, offline-first)."""
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 
 from .models import ModelFn, StubMissingError, StubModel
 from .suite import CaseResult, RunResult, Suite, SuiteLoadError, load_suite_file

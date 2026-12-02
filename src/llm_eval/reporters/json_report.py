@@ -5,9 +5,12 @@ skipped_invalid_lines). Never echoes raw PII (samples are always "***")."""
 from __future__ import annotations
 
 import json
+import os
+import time
 from typing import Any, Dict
 
 from .. import __version__ as _pkg_version
+from ..redact import redact_obj
 
 
 def _usage_for_json(usage: Any) -> Any:
@@ -70,7 +73,17 @@ def render_json(result: Any) -> str:
     return json.dumps(result_to_dict(result), indent=2, ensure_ascii=False) + "\n"
 
 
+def _save_json_atomic(path: str, payload: Dict[str, Any]) -> None:
+    tmp = "%s.tmp-%d-%d" % (path, os.getpid(), time.time_ns())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
 def write_json_report(result: Any, path: str) -> str:
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(render_json(result))
+    payload = redact_obj(result_to_dict(result))
+    _save_json_atomic(path, payload)
     return path

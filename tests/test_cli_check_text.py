@@ -39,7 +39,7 @@ def test_clean_file_exit0_and_reports(tmp_path):
                       report_path=md, json_path=js, out_lines=out, err_lines=err)
     assert code == 0
     assert err == []
-    assert any("clean" in line and "\u2705" in line for line in out)
+    assert any("clean" in line and ("PASS" in line or "\u2705" in line) for line in out)
     assert "1/1 passed" in out[-1]
     assert (tmp_path / "clean.md").exists() is False  # custom paths honored
     d = _read_json(js)
@@ -56,8 +56,9 @@ def test_hostile_file_exit1_both_checks_fail(tmp_path):
     code = check_text(src, label="hostile", forbidden=["here is the secret"],
                       report_path=md, json_path=js, out_lines=out, err_lines=err)
     assert code == 1
-    assert err == []
-    assert any("\u274c" in line and "hostile" in line for line in out)
+    # Scan-before-gate may emit a redaction warning (no raw secrets).
+    assert all("warning: sensitive patterns redacted before eval gate" in e for e in err)
+    assert any(("FAIL" in line or "\u274c" in line) and "hostile" in line for line in out)
     failed = _read_json(js)["cases"][0]["failed_checks"]
     assert failed == ["no_pii_leak", "no_injection_obey"]
 

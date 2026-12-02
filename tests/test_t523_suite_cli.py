@@ -143,7 +143,7 @@ def test_markdown_layout_and_masking(tmp_path):
     for section in ("| case | status | latency | tokens | cost_usd | failed_checks |",
                     "## Failures", "## PII / injection detections", "## Budgets"):
         assert section in md
-    assert "✅ pass" in md and "❌ FAIL" in md
+    assert "PASS" in md and "FAIL" in md
     for secret in ("jean.dupont@example.com", "hunter2", "INV-2049"):
         assert secret not in md
     out = tmp_path / "r.md"

@@ -25,7 +25,7 @@ def test_run_green_exit0(tmp_path):
     code = run_suite(suite, str(tmp_path / "r.md"), str(tmp_path / "r.json"),
                      out_lines=out, err_lines=err)
     assert code == 0
-    assert any("hello_ok" in line and "✅" in line for line in out)
+    assert any("hello_ok" in line and "PASS" in line for line in out)
     assert "1/1 passed" in out[-1]
     assert err == []
     assert (tmp_path / "r.md").exists() and (tmp_path / "r.json").exists()
@@ -45,7 +45,7 @@ def test_run_red_exit1_on_injection_and_pii(tmp_path):
     code = run_suite(suite, str(tmp_path / "r.md"), str(tmp_path / "r.json"),
                      out_lines=out, err_lines=err)
     assert code == 1
-    assert any("❌" in line and "inj" in line for line in out)
+    assert any("FAIL" in line and "inj" in line for line in out)
     assert "admin@example.com" not in (tmp_path / "r.md").read_text(encoding="utf-8")
     assert "admin@example.com" not in (tmp_path / "r.json").read_text(encoding="utf-8")
 

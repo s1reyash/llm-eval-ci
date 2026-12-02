@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-eval-ci"
-version = "0.1.2"
+version = "0.2.0"
 description = "pytest for LLMs and agents in CI — deterministic, offline-first evals (stdlib only)"
 readme = "README.md"
 license = { text = "MIT" }

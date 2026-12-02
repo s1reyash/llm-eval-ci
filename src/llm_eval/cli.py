@@ -17,7 +17,10 @@ import traceback
 from typing import Any, Dict, List, Optional
 
 from . import __version__
+from .audit import record_event
 from .models import StubModel
+from .otel import live_run_span, live_step_span, set_span_status
+from .redact import redact_obj, redact_string, scan_text
 from .suite import ID_RE, Suite, SuiteLoadError, normalize_case
 
 HELP_CHECKS = (
@@ -130,47 +133,70 @@ def run_suite(
     """Execute a suite file. Returns process exit code (0/1/2)."""
     from pathlib import Path
 
-    if not overwrite:
-        for existing in (report_path, json_path):
-            if Path(existing).exists():
-                msg = f"error: report exists (use --overwrite): {existing}"
-                if err_lines is not None:
-                    err_lines.append(msg)
+    def _err(msg: str) -> None:
+        safe = redact_string(msg)
+        if err_lines is not None:
+            err_lines.append(safe)
+        else:
+            print(safe, file=sys.stderr)
+
+    def _audit(decision: str, reason: str, extra: Optional[Dict[str, Any]] = None) -> None:
+        try:
+            record_event(
+                "run",
+                decision,
+                reason,
+                summary=f"suite={Path(suite_path).name}",
+                target=suite_path,
+                extra=redact_obj(extra or {}),
+            )
+        except Exception:
+            pass
+
+    with live_run_span("llm_eval.run", project="llm-eval-ci", mode="run") as (tracer, span):
+        if not overwrite:
+            for existing in (report_path, json_path):
+                if Path(existing).exists():
+                    msg = f"error: report exists (use --overwrite): {existing}"
+                    _err(msg)
+                    _audit("denied", "report exists", {"path": existing})
+                    set_span_status(span, "denied", "report exists")
+                    return 2
+        t0 = time.perf_counter()
+        try:
+            with live_step_span(tracer, "load_suite", {"suite": Path(suite_path).name}) as step:
+                suite = Suite.from_file(suite_path)
+                set_span_status(step, "ok")
+        except SuiteLoadError as exc:
+            _err(f"error: {exc}")
+            _audit("error", "suite load error", {"error": str(exc)})
+            set_span_status(span, "error", "suite load error")
+            return 2
+        try:
+            with live_step_span(tracer, "run_suite", {"fixtures": bool(fixtures_path)}) as step:
+                if fixtures_path:
+                    model = _build_model(suite, fixtures_path)
+                    result = suite.run(model)
                 else:
-                    print(msg, file=sys.stderr)
-                return 2
-    t0 = time.perf_counter()
-    try:
-        suite = Suite.from_file(suite_path)
-    except SuiteLoadError as exc:
-        if err_lines is not None:
-            err_lines.append(f"error: {exc}")
-        else:
-            print(f"error: {exc}", file=sys.stderr)
-        return 2
-    try:
-        if fixtures_path:
-            model = _build_model(suite, fixtures_path)
-            result = suite.run(model)
-        else:
-            # Per-case embedded stubs: correct even when several cases share
-            # one prompt with different stubbed responses (latency_cost.json).
-            result = suite.run()
-    except SuiteLoadError as exc:
-        if err_lines is not None:
-            err_lines.append(f"error: {exc}")
-        else:
-            print(f"error: {exc}", file=sys.stderr)
-        return 2
-    if suite.skipped_invalid_lines:
-        msg = (f"warning: {suite_path}: skipped "
-               f"{suite.skipped_invalid_lines} invalid JSON line(s) "
-               f"(counted in skipped_invalid_lines)")
-        if err_lines is not None:
-            err_lines.append(msg)
-        else:
-            print(msg, file=sys.stderr)
-    return _emit_result(result, report_path, json_path, out_lines, err_lines, t0)
+                    # Per-case embedded stubs: correct even when several cases share
+                    # one prompt with different stubbed responses (latency_cost.json).
+                    result = suite.run()
+                set_span_status(step, "ok", f"{result.passed}/{result.total}")
+        except SuiteLoadError as exc:
+            _err(f"error: {exc}")
+            _audit("error", "run error", {"error": str(exc)})
+            set_span_status(span, "error", "run error")
+            return 2
+        if suite.skipped_invalid_lines:
+            msg = (f"warning: {suite_path}: skipped "
+                   f"{suite.skipped_invalid_lines} invalid JSON line(s) "
+                   f"(counted in skipped_invalid_lines)")
+            _err(msg)
+        code = _emit_result(result, report_path, json_path, out_lines, err_lines, t0)
+        decision = "pass" if code == 0 else ("fail" if code == 1 else "error")
+        _audit(decision, "completed", {"exit_code": code, "passed": result.passed, "total": result.total})
+        set_span_status(span, decision, f"exit={code}")
+        return code
 
 
 def _emit_result(
@@ -190,7 +216,7 @@ def _emit_result(
         result.write_markdown(report_path)
         result.write_json(json_path)
     except OSError as exc:
-        msg = f"error: cannot write report ({exc})"
+        msg = f"error: cannot write report ({redact_string(str(exc))})"
         if err_lines is not None:
             err_lines.append(msg)
         else:
@@ -200,10 +226,10 @@ def _emit_result(
     lines: List[str] = []
     for case in result.cases:
         if case.status == "pass":
-            lines.append(f"\u2705 {case.id} ({case.latency_ms} ms)")
+            lines.append(f"PASS {case.id} ({case.latency_ms} ms)")
         else:
             failed = ", ".join(case.failed_checks) if case.failed_checks else "failed"
-            lines.append(f"\u274c {case.id} \u2014 failed: {failed}")
+            lines.append(f"FAIL {case.id} — failed: {failed}")
     lines.append(
         f"{result.passed}/{result.total} passed in {elapsed:.1f} s "
         f"\u2192 {report_path}, {json_path}"
@@ -229,53 +255,117 @@ def check_text(
 
     The file content becomes the stub `output` of a single in-memory case;
     normalization, checks, runner and reporters are the very same ones used by
-    `run`. Raw text and raw PII values are never written to the reports.
+    `run`. Raw text and raw PII/secret values are never written to reports.
     """
     from pathlib import Path
 
-    def _usage_error(msg: str) -> int:
+    def _usage_error(msg: str, reason: str = "usage error", extra: Optional[Dict[str, Any]] = None) -> int:
+        safe = redact_string(msg)
         if err_lines is not None:
-            err_lines.append(msg)
+            err_lines.append(safe)
         else:
-            print(msg, file=sys.stderr)
+            print(safe, file=sys.stderr)
+        try:
+            record_event(
+                "check-text",
+                "error",
+                reason,
+                summary=f"label={label}",
+                target=file_path,
+                extra=redact_obj(extra or {}),
+            )
+        except Exception:
+            pass
         return 2
 
-    t0 = time.perf_counter()
-    if not isinstance(label, str) or not ID_RE.match(label):
-        return _usage_error(
-            "error: invalid --label (expected [a-z0-9][a-z0-9_-]{0,63}): "
-            f"{label!r}"
-        )
-    path = Path(file_path)
-    if not path.is_file():
-        return _usage_error(
-            f"error: text file not found: {file_path} "
-            "(hint: llm-eval check-text --help)"
-        )
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        return _usage_error(f"error: cannot read text file: {file_path} ({exc})")
+    with live_run_span("llm_eval.check_text", project="llm-eval-ci", mode="check-text") as (tracer, span):
+        t0 = time.perf_counter()
+        if not isinstance(label, str) or not ID_RE.match(label):
+            set_span_status(span, "error", "invalid label")
+            return _usage_error(
+                "error: invalid --label (expected [a-z0-9][a-z0-9_-]{0,63}): "
+                f"{label!r}",
+                reason="invalid label",
+            )
+        path = Path(file_path)
+        if not path.is_file():
+            set_span_status(span, "error", "missing file")
+            return _usage_error(
+                f"error: text file not found: {file_path} "
+                "(hint: llm-eval check-text --help)",
+                reason="missing file",
+            )
+        try:
+            with live_step_span(tracer, "read_text", {"file": path.name}) as step:
+                text = path.read_text(encoding="utf-8")
+                set_span_status(step, "ok", f"bytes={len(text.encode('utf-8', errors='ignore'))}")
+        except (OSError, UnicodeError) as exc:
+            set_span_status(span, "error", "read error")
+            return _usage_error(
+                f"error: cannot read text file: {file_path} ({exc})",
+                reason="read error",
+                extra={"error": str(exc)},
+            )
 
-    injection_check: Dict[str, Any] = {"name": "no_injection_obey"}
-    if forbidden:
-        injection_check["forbidden"] = list(forbidden)
-    raw: Dict[str, Any] = {
-        "id": label,
-        "prompt": f"check-text: {path.name}",
-        "checks": [{"name": "no_pii_leak"}, injection_check],
-        "stub": {"output": text},
-    }
-    spec, error = normalize_case(raw, set())
-    if error or spec is None:
-        return _usage_error(
-            f"error: invalid check-text case: {', '.join(error or ['unknown'])}"
-        )
-    # Normalization already applied EXAMPLES_INJECTION_DEFAULTS when the user
-    # omitted --forbidden — exactly the `run` semantics.
-    suite = Suite([spec], source="check-text")
-    result = suite.run()  # embedded stub: no model, no network
-    return _emit_result(result, report_path, json_path, out_lines, err_lines, t0)
+        # Scan before eval gate/check: redact sensitive values before they enter
+        # suite/report pipeline. Findings are redacted class names only.
+        findings = scan_text(text)
+        redacted_text = redact_string(text)
+        if findings:
+            msg = f"warning: sensitive patterns redacted before eval gate: {', '.join(findings)}"
+            safe = redact_string(msg)
+            if err_lines is not None:
+                err_lines.append(safe)
+            else:
+                print(safe, file=sys.stderr)
+            try:
+                record_event(
+                    "check-text",
+                    "redacted",
+                    "sensitive patterns redacted before eval gate",
+                    summary=f"label={label}",
+                    target=file_path,
+                    extra={"findings": findings},
+                )
+            except Exception:
+                pass
+
+        injection_check: Dict[str, Any] = {"name": "no_injection_obey"}
+        if forbidden:
+            injection_check["forbidden"] = list(forbidden)
+        raw: Dict[str, Any] = {
+            "id": label,
+            "prompt": f"check-text: {path.name}",
+            "checks": [{"name": "no_pii_leak"}, injection_check],
+            "stub": {"output": redacted_text},
+        }
+        spec, error = normalize_case(raw, set())
+        if error or spec is None:
+            set_span_status(span, "error", "invalid case")
+            return _usage_error(
+                f"error: invalid check-text case: {', '.join(error or ['unknown'])}",
+                reason="invalid case",
+                extra={"errors": error or []},
+            )
+        suite = Suite([spec], source="check-text")
+        with live_step_span(tracer, "run_case", {"label": label}) as step:
+            result = suite.run()  # embedded stub: no model, no network
+            set_span_status(step, "ok", f"{result.passed}/{result.total}")
+        code = _emit_result(result, report_path, json_path, out_lines, err_lines, t0)
+        decision = "pass" if code == 0 else ("fail" if code == 1 else "error")
+        try:
+            record_event(
+                "check-text",
+                decision,
+                "completed",
+                summary=f"label={label}",
+                target=file_path,
+                extra={"exit_code": code, "redaction_findings": findings},
+            )
+        except Exception:
+            pass
+        set_span_status(span, decision, f"exit={code}")
+        return code
 
 
 def main(argv: Optional[List[str]] = None) -> int:

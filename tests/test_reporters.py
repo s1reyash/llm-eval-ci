@@ -60,7 +60,7 @@ def test_markdown_layout_and_masking(tmp_path):
     assert md.splitlines()[0].startswith("# llm-eval report")
     assert "| case | status | latency | tokens | cost_usd | failed_checks |" in md
     assert "1 passed (50.0%)" in md
-    assert "✅ pass" in md and "❌ FAIL" in md
+    assert "PASS" in md and "FAIL" in md
     assert "## Failures" in md and "## PII / injection detections" in md
     assert "## Budgets" in md and "***" in md
     assert "admin@example.com" not in md and "jean.dupont" not in md

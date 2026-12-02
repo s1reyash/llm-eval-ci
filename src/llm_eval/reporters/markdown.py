@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import time
 from datetime import datetime, timezone
 from typing import Any, Mapping
+
+from ..redact import redact_string
 
 
 def _tokens_of(case: Any) -> str:
@@ -26,8 +30,8 @@ def _cost_of(case: Any) -> str:
 
 def _status_cell(case: Any) -> str:
     if case.status == "pass":
-        return "✅ pass"
-    return "❌ FAIL"
+        return "PASS"
+    return "FAIL"
 
 
 def _failed_cell(case: Any) -> str:
@@ -71,7 +75,7 @@ def render_markdown(result: Any) -> str:
         lines.append("_Aucun._")
     else:
         for case in failures:
-            lines.append(f"### ❌ {case.id}")
+            lines.append(f"### FAIL {case.id}")
             details = getattr(case, "details", None) or {}
             for name in case.failed_checks:
                 detail = details.get(name, f"check `{name}` failed.")
@@ -111,6 +115,11 @@ def render_markdown(result: Any) -> str:
 
 
 def write_markdown_report(result: Any, path: str) -> str:
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(render_markdown(result))
+    content = redact_string(render_markdown(result))
+    tmp = "%s.tmp-%d-%d" % (path, os.getpid(), time.time_ns())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
     return path
